@@ -73,7 +73,25 @@ SNI_POOL_SG=(
     "mwti.edu.sg"
 )
 
-SNI_POOL=("${SNI_POOL_JP[@]}" "${SNI_POOL_SG[@]}")
+# 内置冷门香港学校官网 SNI 池 (均已实测支持 TLS 1.3 + HTTP/2，非 Cloudflare/Sucuri/CloudFront/Wix，IP 互不重复)
+SNI_POOL_HK=(
+    "st-johannes.edu.hk"
+    "tpmk.edu.hk"
+    "cyt.edu.hk"
+    "ss.hoyu.edu.hk"
+    "www.wcbss.edu.hk"
+    "www.plkchc.edu.hk"
+    "www.stgss.edu.hk"
+    "lccs.edu.hk"
+    "www.keiwan.edu.hk"
+    "www.pohckwps.edu.hk"
+    "www.aspcps.edu.hk"
+    "www.skhtswlo.edu.hk"
+    "www.tkocps.edu.hk"
+    "www.stps.edu.hk"
+)
+
+SNI_POOL=("${SNI_POOL_JP[@]}" "${SNI_POOL_SG[@]}" "${SNI_POOL_HK[@]}")
 
 # 检查是否为 Root 用户
 if [[ $EUID -ne 0 ]]; then
@@ -214,7 +232,7 @@ choose_port() {
     esac
 }
 
-# 检测本机国家代码以推荐默认 SNI 地区 (JP -> 1, SG -> 2, 其他/失败 -> 3)
+# 检测本机国家代码以推荐默认 SNI 地区 (JP -> 1, SG -> 2, HK -> 3, 其他/失败 -> 4)
 detect_sni_region_default() {
     local cc=""
     if command -v curl >/dev/null 2>&1; then
@@ -223,7 +241,8 @@ detect_sni_region_default() {
     case "$cc" in
         JP) echo "1" ;;
         SG) echo "2" ;;
-        *)  echo "3" ;;
+        HK) echo "3" ;;
+        *)  echo "4" ;;
     esac
 }
 
@@ -275,19 +294,23 @@ get_random_sni() {
 # 选择伪装 SNI 域名
 choose_sni() {
     local default_choice choice custom_sni idx i tag default_label
+    local jp_count=${#SNI_POOL_JP[@]}
+    local jp_sg_count=$(( ${#SNI_POOL_JP[@]} + ${#SNI_POOL_SG[@]} ))
     default_choice=$(detect_sni_region_default)
     case "$default_choice" in
         1) default_label="日本随机" ;;
         2) default_label="新加坡随机" ;;
-        *) default_label="日新混合随机" ;;
+        3) default_label="香港随机" ;;
+        *) default_label="日新港混合随机" ;;
     esac
 
     echo -e "\n请选择 REALITY 伪装目标域名 (SNI):" >&2
     echo -e " 1. 日本 (JP) 随机冷门域名 (${#SNI_POOL_JP[@]} 个已验证 TLS 1.3 + H2 学校官网)" >&2
     echo -e " 2. 新加坡 (SG) 随机冷门域名 (${#SNI_POOL_SG[@]} 个已验证 TLS 1.3 + H2 学校官网)" >&2
-    echo -e " 3. 日本 + 新加坡混合随机 (${#SNI_POOL[@]} 个)" >&2
-    echo -e " 4. 从内置列表手动选择 (JP / SG)" >&2
-    echo -e " 5. 自定义域名" >&2
+    echo -e " 3. 香港 (HK) 随机冷门域名 (${#SNI_POOL_HK[@]} 个已验证 TLS 1.3 + H2 学校官网)" >&2
+    echo -e " 4. 日 / 新 / 港混合随机 (${#SNI_POOL[@]} 个)" >&2
+    echo -e " 5. 从内置列表手动选择 (JP / SG / HK)" >&2
+    echo -e " 6. 自定义域名" >&2
     read -rp "请选择 [默认 ${default_choice} - ${default_label}]: " choice
     choice="${choice:-$default_choice}"
 
@@ -299,15 +322,20 @@ choose_sni() {
             get_random_sni "${SNI_POOL_SG[@]}"
             ;;
         3)
-            get_random_sni "${SNI_POOL[@]}"
+            get_random_sni "${SNI_POOL_HK[@]}"
             ;;
         4)
+            get_random_sni "${SNI_POOL[@]}"
+            ;;
+        5)
             echo -e "\n内置冷门域名列表:" >&2
             for ((i = 0; i < ${#SNI_POOL[@]}; i++)); do
-                if (( i < ${#SNI_POOL_JP[@]} )); then
+                if (( i < jp_count )); then
                     tag="JP"
-                else
+                elif (( i < jp_sg_count )); then
                     tag="SG"
+                else
+                    tag="HK"
                 fi
                 printf " %2d. [%s] %s\n" $((i + 1)) "$tag" "${SNI_POOL[$i]}" >&2
             done
@@ -319,7 +347,7 @@ choose_sni() {
                 get_random_sni "${SNI_POOL[@]}"
             fi
             ;;
-        5)
+        6)
             while true; do
                 read -rp "请输入支持 TLS 1.3 的域名 (无需 https://): " custom_sni
                 custom_sni=$(echo "$custom_sni" | tr -d '[:space:]')
