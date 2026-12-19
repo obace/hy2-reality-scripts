@@ -26,8 +26,8 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 SHORTCUT_BIN="/usr/local/bin/vless"
 LEGACY_SHORTCUT_BIN="/usr/local/bin/reality"
 
-# 内置冷门日本学校官网 SNI 池 (均已实测支持 TLS 1.3 + HTTP/2)
-SNI_POOL=(
+# 内置冷门日本学校官网 SNI 池 (均已实测支持 TLS 1.3 + HTTP/2，非 Cloudflare)
+SNI_POOL_JP=(
     "www.oki-hs.ed.jp"
     "www.nodai-nagano.ac.jp"
     "www.majc.ac.jp"
@@ -53,6 +53,27 @@ SNI_POOL=(
     "obs.ac.jp"
     "laughandpeace.ac.jp"
 )
+
+# 内置冷门新加坡学校官网 SNI 池 (均已实测支持 TLS 1.3 + HTTP/2，非 Cloudflare/Sucuri/CloudFront)
+SNI_POOL_SG=(
+    "hanbridge.edu.sg"
+    "sstc.edu.sg"
+    "www.edulearn.edu.sg"
+    "ega.edu.sg"
+    "trinitycollege.edu.sg"
+    "www.nycollege.edu.sg"
+    "beacon.edu.sg"
+    "www.stei.edu.sg"
+    "www.sbc.edu.sg"
+    "ttc.edu.sg"
+    "www.etcasia.edu.sg"
+    "www.bgst.edu.sg"
+    "www.brmclittlelights.edu.sg"
+    "almaarif.edu.sg"
+    "mwti.edu.sg"
+)
+
+SNI_POOL=("${SNI_POOL_JP[@]}" "${SNI_POOL_SG[@]}")
 
 # 检查是否为 Root 用户
 if [[ $EUID -ne 0 ]]; then
@@ -193,17 +214,35 @@ choose_port() {
     esac
 }
 
-# 从内置池随机获取一个可用 SNI 域名
+# 检测本机国家代码以推荐默认 SNI 地区 (JP -> 1, SG -> 2, 其他/失败 -> 3)
+detect_sni_region_default() {
+    local cc=""
+    if command -v curl >/dev/null 2>&1; then
+        cc=$(curl -fsS --max-time 2 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+    fi
+    case "$cc" in
+        JP) echo "1" ;;
+        SG) echo "2" ;;
+        *)  echo "3" ;;
+    esac
+}
+
+# 从指定域名池随机获取一个可用 SNI 域名
 get_random_sni() {
+    local -a pool=("$@")
+    if (( ${#pool[@]} == 0 )); then
+        pool=("${SNI_POOL[@]}")
+    fi
+
     local -a candidates=()
     local candidate=""
     local fallback=""
     local checked=0
 
     if command -v shuf >/dev/null 2>&1; then
-        mapfile -t candidates < <(shuf -e "${SNI_POOL[@]}")
+        mapfile -t candidates < <(shuf -e "${pool[@]}")
     else
-        local -a pool_copy=("${SNI_POOL[@]}")
+        local -a pool_copy=("${pool[@]}")
         local idx
         while (( ${#pool_copy[@]} > 0 )); do
             idx=$((RANDOM % ${#pool_copy[@]}))
@@ -235,32 +274,52 @@ get_random_sni() {
 
 # 选择伪装 SNI 域名
 choose_sni() {
-    local choice custom_sni idx i
+    local default_choice choice custom_sni idx i tag default_label
+    default_choice=$(detect_sni_region_default)
+    case "$default_choice" in
+        1) default_label="日本随机" ;;
+        2) default_label="新加坡随机" ;;
+        *) default_label="日新混合随机" ;;
+    esac
+
     echo -e "\n请选择 REALITY 伪装目标域名 (SNI):" >&2
-    echo -e " 1. 随机冷门域名 (推荐，从内置 ${#SNI_POOL[@]} 个已验证 TLS 1.3 + H2 学校官网随机抽取)" >&2
-    echo -e " 2. 从内置列表手动选择" >&2
-    echo -e " 3. 自定义域名" >&2
-    read -rp "请选择 [默认 1]: " choice
-    choice="${choice:-1}"
+    echo -e " 1. 日本 (JP) 随机冷门域名 (${#SNI_POOL_JP[@]} 个已验证 TLS 1.3 + H2 学校官网)" >&2
+    echo -e " 2. 新加坡 (SG) 随机冷门域名 (${#SNI_POOL_SG[@]} 个已验证 TLS 1.3 + H2 学校官网)" >&2
+    echo -e " 3. 日本 + 新加坡混合随机 (${#SNI_POOL[@]} 个)" >&2
+    echo -e " 4. 从内置列表手动选择 (JP / SG)" >&2
+    echo -e " 5. 自定义域名" >&2
+    read -rp "请选择 [默认 ${default_choice} - ${default_label}]: " choice
+    choice="${choice:-$default_choice}"
 
     case "$choice" in
         1)
-            get_random_sni
+            get_random_sni "${SNI_POOL_JP[@]}"
             ;;
         2)
+            get_random_sni "${SNI_POOL_SG[@]}"
+            ;;
+        3)
+            get_random_sni "${SNI_POOL[@]}"
+            ;;
+        4)
             echo -e "\n内置冷门域名列表:" >&2
             for ((i = 0; i < ${#SNI_POOL[@]}; i++)); do
-                printf " %2d. %s\n" $((i + 1)) "${SNI_POOL[$i]}" >&2
+                if (( i < ${#SNI_POOL_JP[@]} )); then
+                    tag="JP"
+                else
+                    tag="SG"
+                fi
+                printf " %2d. [%s] %s\n" $((i + 1)) "$tag" "${SNI_POOL[$i]}" >&2
             done
             read -rp "请输入编号 [1-${#SNI_POOL[@]}，直接回车则随机]: " idx
             if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#SNI_POOL[@]} )); then
                 echo "${SNI_POOL[$((idx - 1))]}"
             else
                 echo -e "${YELLOW}未选择有效编号，改为随机选取。${PLAIN}" >&2
-                get_random_sni
+                get_random_sni "${SNI_POOL[@]}"
             fi
             ;;
-        3)
+        5)
             while true; do
                 read -rp "请输入支持 TLS 1.3 的域名 (无需 https://): " custom_sni
                 custom_sni=$(echo "$custom_sni" | tr -d '[:space:]')
@@ -274,7 +333,7 @@ choose_sni() {
             ;;
         *)
             echo -e "${YELLOW}输入无效，将随机选取伪装域名。${PLAIN}" >&2
-            get_random_sni
+            get_random_sni "${SNI_POOL[@]}"
             ;;
     esac
 }
