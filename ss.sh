@@ -169,8 +169,9 @@ get_random_pass() {
 }
 
 # 检测系统是否启用 IPv6 (决定绑定 :: 还是 0.0.0.0)
+# 注意: /proc/net/if_inet6 是 procfs 虚拟文件，st_size 始终为 0，不能用 -s 判断
 get_listen_addr() {
-    if [[ -f /proc/net/if_inet6 && -s /proc/net/if_inet6 ]]; then
+    if [[ -r /proc/net/if_inet6 ]] && grep -q '[^[:space:]]' /proc/net/if_inet6 2>/dev/null; then
         echo "::"
     else
         echo "0.0.0.0"
