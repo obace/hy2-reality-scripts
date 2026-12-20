@@ -1,13 +1,66 @@
 #!/bin/bash
 
 # ==========================================
-# Hysteria 2 一键管理脚本 (Bing自签版 + 快捷指令)
+# Hysteria 2 一键管理脚本 (自签伪装版 + 快捷指令)
 #   - 快捷指令: 输入 hy2 即可呼出菜单
-#   - 特性: 自动放行 UDP 防火墙 / 证书含 SAN / 最小权限 / 支持 SOCKS5 落地
+#   - 特性: 自动放行 UDP 防火墙 / 分地区随机伪装域名 / 证书含 SAN / 最小权限 / 支持 SOCKS5 落地
 # ==========================================
 
 # 脚本托管地址 (用于生成快捷指令)
 SCRIPT_URL="https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/hy.sh"
+
+# 各地区冷门伪装域名池 (均已实测直出 HTTP 200 text/html，无跳转、无 Cloudflare/CloudFront/Sucuri/Wix)
+MASQ_POOL_US=(
+    "www.cornellcollege.edu"
+    "www.bennington.edu"
+    "www.smcvt.edu"
+    "www.grinnell.edu"
+)
+MASQ_POOL_SG=(
+    "trinitycollege.edu.sg"
+    "www.stei.edu.sg"
+    "beacon.edu.sg"
+    "www.edulearn.edu.sg"
+)
+MASQ_POOL_HK=(
+    "cyt.edu.hk"
+    "tpmk.edu.hk"
+    "lccs.edu.hk"
+    "www.wcbss.edu.hk"
+)
+MASQ_POOL_JP=(
+    "www.nodai-nagano.ac.jp"
+    "www.toribi.ac.jp"
+    "www.majc.ac.jp"
+    "hakodate-jc.ac.jp"
+)
+MASQ_POOL_KR=(
+    "www.yeonsung.ac.kr"
+    "www.bau.ac.kr"
+    "www.chu.ac.kr"
+    "www.csj.ac.kr"
+)
+MASQ_POOL_DE=(
+    "www.ub.uni-frankfurt.de"
+    "www.schirn.de"
+    "www.mfk-frankfurt.de"
+    "frankfurter-goethe-haus.de"
+)
+MASQ_POOL_UK=(
+    "www.gsmd.ac.uk"
+    "www.icmp.ac.uk"
+    "www.rcm.ac.uk"
+    "www.lipa.ac.uk"
+)
+MASQ_POOL_ALL=(
+    "${MASQ_POOL_US[@]}"
+    "${MASQ_POOL_SG[@]}"
+    "${MASQ_POOL_HK[@]}"
+    "${MASQ_POOL_JP[@]}"
+    "${MASQ_POOL_KR[@]}"
+    "${MASQ_POOL_DE[@]}"
+    "${MASQ_POOL_UK[@]}"
+)
 
 # 颜色定义
 RED="\033[31m"
@@ -251,9 +304,84 @@ save_landing() {
     mv -f "$tmp_file" "$LANDING_FILE"
 }
 
-# 生成自签名证书 (CN + SAN=bing.com)
+# 校验域名格式
+is_valid_domain() {
+    local d="$1"
+    [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] && (( ${#d} <= 253 ))
+}
+
+# 从指定候选列表中随机抽取一个域名
+pick_random_domain() {
+    local -a pool=("$@")
+    local count=${#pool[@]}
+    (( count > 0 )) || return 1
+    if command -v shuf >/dev/null 2>&1; then
+        printf '%s\n' "${pool[@]}" | shuf -n 1
+    else
+        printf '%s\n' "${pool[RANDOM % count]}"
+    fi
+}
+
+# 交互式选择国家/地区并随机匹配伪装域名 (结果写入 SELECTED_DOMAIN)
+select_masq_domain() {
+    SELECTED_DOMAIN=""
+    local choice region_name="" custom=""
+    while true; do
+        echo -e "\n----------------------------------------"
+        echo -e "请选择伪装域名地区 (将随机匹配该地区域名):"
+        echo -e "  ${GREEN}1.${PLAIN} 美国 (US)"
+        echo -e "  ${GREEN}2.${PLAIN} 新加坡 (SG)"
+        echo -e "  ${GREEN}3.${PLAIN} 香港 (HK)"
+        echo -e "  ${GREEN}4.${PLAIN} 日本 (JP)"
+        echo -e "  ${GREEN}5.${PLAIN} 韩国 (KR)"
+        echo -e "  ${GREEN}6.${PLAIN} 法兰克福 / 德国 (DE)"
+        echo -e "  ${GREEN}7.${PLAIN} 英国 (UK)"
+        echo -e "  ${GREEN}8.${PLAIN} 随机所有地区 (默认，直接回车)"
+        echo -e "  ${GREEN}9.${PLAIN} 手动输入自定义域名"
+        echo -e "----------------------------------------"
+        read -rp "请选择 [1-9] (默认 8): " choice || return 1
+        choice="${choice:-8}"
+        case "$choice" in
+            1) region_name="美国 (US)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_US[@]}") ;;
+            2) region_name="新加坡 (SG)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_SG[@]}") ;;
+            3) region_name="香港 (HK)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_HK[@]}") ;;
+            4) region_name="日本 (JP)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_JP[@]}") ;;
+            5) region_name="韩国 (KR)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_KR[@]}") ;;
+            6) region_name="法兰克福 / 德国 (DE)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_DE[@]}") ;;
+            7) region_name="英国 (UK)"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_UK[@]}") ;;
+            8) region_name="所有地区随机"; SELECTED_DOMAIN=$(pick_random_domain "${MASQ_POOL_ALL[@]}") ;;
+            9)
+                read -rp "请输入伪装域名 (例如 www.example.com): " custom || return 1
+                custom=$(printf '%s' "$custom" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s|^https?://||; s|/.*$||')
+                if ! is_valid_domain "$custom"; then
+                    echo -e "${RED}域名格式无效，请重新选择！${PLAIN}"
+                    continue
+                fi
+                region_name="自定义"
+                SELECTED_DOMAIN="$custom"
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 1-9。${PLAIN}"
+                continue
+                ;;
+        esac
+        if [[ -z "$SELECTED_DOMAIN" ]]; then
+            echo -e "${RED}域名抽取失败，请重试。${PLAIN}"
+            continue
+        fi
+        echo -e "${GREEN}已选地区: ${region_name} -> 伪装域名: ${SELECTED_DOMAIN}${PLAIN}"
+        return 0
+    done
+}
+
+# 生成自签名证书 (CN + SAN=伪装域名)
 generate_cert() {
-    echo -e "${YELLOW}正在生成自签名证书 (域名: bing.com)...${PLAIN}"
+    local domain="$1"
+    if ! is_valid_domain "$domain"; then
+        echo -e "${RED}无效的证书域名: ${domain}${PLAIN}"
+        return 1
+    fi
+    echo -e "${YELLOW}正在生成自签名证书 (域名: ${domain})...${PLAIN}"
     mkdir -p "$CONFIG_DIR"
 
     local openssl_conf err_out rc
@@ -271,11 +399,7 @@ distinguished_name = dn
 x509_extensions = v3_req
 
 [dn]
-C = US
-ST = Washington
-L = Redmond
-O = Microsoft Corporation
-CN = bing.com
+CN = ${domain}
 
 [v3_req]
 basicConstraints = CA:FALSE
@@ -284,7 +408,7 @@ extendedKeyUsage = serverAuth
 subjectAltName = @alt_names
 
 [alt_names]
-DNS.1 = bing.com
+DNS.1 = ${domain}
 EOF
 
     # 使用 umask 077 避免私钥刚创建时短暂全局可读
@@ -342,6 +466,14 @@ apply_permissions() {
 write_config() {
     local port="$1"
     local password="$2"
+    local domain="${3:-}"
+    if [[ -z "$domain" ]]; then
+        domain=$(get_config_sni)
+    fi
+    if ! is_valid_domain "$domain"; then
+        echo -e "${RED}无效的伪装域名: ${domain}${PLAIN}"
+        return 1
+    fi
     mkdir -p "$CONFIG_DIR"
     load_landing
 
@@ -367,7 +499,7 @@ auth:
 masquerade:
   type: proxy
   proxy:
-    url: https://bing.com
+    url: https://${domain}
     rewriteHost: true
 EOF
 
@@ -591,6 +723,43 @@ get_config_password() {
     ' "$CONFIG_FILE"
 }
 
+# 从配置文件读取 masquerade.proxy.url 中的伪装域名 (失败则回退到证书 CN)
+get_config_sni() {
+    local domain=""
+    if [[ -f "$CONFIG_FILE" ]]; then
+        domain=$(awk '
+            /^[[:alpha:]_]+:[[:space:]]*(#.*)?$/ {
+                in_masq = ($0 ~ /^masquerade:[[:space:]]*(#.*)?$/)
+                next
+            }
+            in_masq && /^[[:space:]]+url:[[:space:]]*/ {
+                val = $0
+                sub(/^[[:space:]]+url:[[:space:]]*/, "", val)
+                sub(/[[:space:]]+#.*$/, "", val)
+                sub(/[[:space:]]*$/, "", val)
+                if (length(val) >= 2) {
+                    fc = substr(val, 1, 1)
+                    lc = substr(val, length(val), 1)
+                    if ((fc == "\"" && lc == "\"") || (fc == sprintf("%c", 39) && lc == sprintf("%c", 39))) {
+                        val = substr(val, 2, length(val) - 2)
+                    }
+                }
+                sub(/^https?:\/\//, "", val)
+                sub(/\/.*$/, "", val)
+                sub(/:[0-9]+$/, "", val)
+                print val
+                exit
+            }
+        ' "$CONFIG_FILE")
+    fi
+    if ! is_valid_domain "$domain" && [[ -f "$CERT_FILE" ]] && command -v openssl >/dev/null 2>&1; then
+        domain=$(openssl x509 -in "$CERT_FILE" -noout -subject 2>/dev/null | sed -nE 's/.*CN[[:space:]]*=[[:space:]]*([^,\/]+).*/\1/p' | tr -d '[:space:]')
+    fi
+    if is_valid_domain "$domain"; then
+        echo "$domain"
+    fi
+}
+
 # 备份当前配置以便失败回滚
 backup_configs() {
     BACKUP_CONFIG=""
@@ -671,12 +840,17 @@ install_hy2() {
 
     systemctl stop "$SERVICE_NAME" 2>/dev/null
 
-    local port password
+    local port password sni
+    select_masq_domain || {
+        echo -e "${YELLOW}已取消安装。${PLAIN}"
+        return 1
+    }
+    sni="$SELECTED_DOMAIN"
     port=$(get_random_port)
     password=$(get_random_pass)
 
-    generate_cert || return 1
-    write_config "$port" "$password" || return 1
+    generate_cert "$sni" || return 1
+    write_config "$port" "$password" "$sni" || return 1
     open_firewall_port "$port"
 
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
@@ -701,10 +875,12 @@ show_config() {
     fi
 
     load_landing
-    local port password encoded_pass ip display_ip link_host hy2_link status_text landing_text
+    local port password encoded_pass sni ip display_ip link_host hy2_link status_text landing_text
     port=$(get_config_port)
     password=$(get_config_password)
     encoded_pass=$(url_encode "$password")
+    sni=$(get_config_sni)
+    sni="${sni:-<伪装域名>}"
     ip=$(get_ip)
     display_ip="${ip:-<服务器IP>}"
     link_host="$display_ip"
@@ -731,23 +907,24 @@ show_config() {
     echo -e "IP 地址 : ${GREEN}${display_ip}${PLAIN}"
     echo -e "端口    : ${GREEN}${port}${PLAIN} (UDP)"
     echo -e "密码    : ${GREEN}${password}${PLAIN}"
-    echo -e "SNI     : ${GREEN}bing.com${PLAIN}"
+    echo -e "伪装/SNI: ${GREEN}${sni}${PLAIN}"
     echo -e "落地出站: ${landing_text}"
     echo -e "========================================"
 
-    hy2_link="hy2://${encoded_pass}@${link_host}:${port}/?insecure=1&sni=bing.com#Hysteria2-Bing"
+    hy2_link="hy2://${encoded_pass}@${link_host}:${port}/?insecure=1&sni=${sni}#Hysteria2-${sni}"
     echo -e "分享链接 (复制导入客户端):"
     echo -e "${YELLOW}${hy2_link}${PLAIN}"
     echo -e "========================================"
     echo -e "${YELLOW}注意：自签名证书需在客户端开启【允许不安全连接 / 跳过证书验证】。${PLAIN}\n"
 }
 
-# 读取并校验当前端口和密码
+# 读取并校验当前端口、密码和伪装域名
 load_current_creds() {
     CURRENT_PORT=$(get_config_port)
     CURRENT_PASS=$(get_config_password)
-    if ! is_valid_port "$CURRENT_PORT" || [[ -z "$CURRENT_PASS" ]]; then
-        echo -e "${RED}错误：无法从 ${CONFIG_FILE} 正确解析当前端口或密码，已中止修改以避免损坏配置！${PLAIN}"
+    CURRENT_SNI=$(get_config_sni)
+    if ! is_valid_port "$CURRENT_PORT" || [[ -z "$CURRENT_PASS" ]] || ! is_valid_domain "$CURRENT_SNI"; then
+        echo -e "${RED}错误：无法从 ${CONFIG_FILE} 正确解析当前端口、密码或伪装域名，已中止修改以避免损坏配置！${PLAIN}"
         return 1
     fi
     return 0
@@ -778,7 +955,7 @@ change_port() {
         return 1
     }
 
-    if ! write_config "$new_port" "$CURRENT_PASS"; then
+    if ! write_config "$new_port" "$CURRENT_PASS" "$CURRENT_SNI"; then
         restore_configs
         return 1
     fi
@@ -823,7 +1000,7 @@ change_password() {
         return 1
     }
 
-    if ! write_config "$CURRENT_PORT" "$new_pass"; then
+    if ! write_config "$CURRENT_PORT" "$new_pass" "$CURRENT_SNI"; then
         restore_configs
         return 1
     fi
@@ -875,7 +1052,7 @@ manage_landing_ip() {
             return 1
         }
         rm -f "$LANDING_FILE"
-        if ! write_config "$CURRENT_PORT" "$CURRENT_PASS"; then
+        if ! write_config "$CURRENT_PORT" "$CURRENT_PASS" "$CURRENT_SNI"; then
             restore_configs
             return 1
         fi
@@ -903,7 +1080,7 @@ manage_landing_ip() {
     }
 
     if ! save_landing "$PARSED_SOCKS_URL" "$PARSED_SOCKS_USER" "$PARSED_SOCKS_PASS" "$PARSED_SOCKS_HOST" "$PARSED_SOCKS_PORT" || \
-       ! write_config "$CURRENT_PORT" "$CURRENT_PASS"; then
+       ! write_config "$CURRENT_PORT" "$CURRENT_PASS" "$CURRENT_SNI"; then
         restore_configs
         return 1
     fi
@@ -968,10 +1145,15 @@ menu() {
     while true; do
         clear
         load_landing
+        local cur_sni=""
+        [[ -f "$CONFIG_FILE" ]] && cur_sni=$(get_config_sni)
         echo -e "#############################################"
-        echo -e "#    Hysteria 2 一键管理脚本 (Bing自签版)   #"
+        echo -e "#    Hysteria 2 一键管理脚本 (自签伪装版)   #"
         echo -e "#############################################"
         echo -e " 当前状态: $(get_status_banner)"
+        if [[ -n "$cur_sni" ]]; then
+            echo -e " 伪装域名: ${GREEN}${cur_sni}${PLAIN}"
+        fi
         if [[ -n "$SOCKS_URL" ]]; then
             echo -e " 落地出站: ${GREEN}${SOCKS_URL}${PLAIN}"
         else
