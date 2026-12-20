@@ -5,7 +5,7 @@
 #   - 加密方式: aes-128-gcm
 #   - 传输协议: 纯 TCP (tcp_only)
 #   - 快捷指令: 输入 ssmgr 即可呼出菜单 (不与系统 ss 命令冲突)
-#   - 特性: 自动校验 SHA256 / 随机高位端口 / 自动放行 TCP 防火墙 / 最小权限运行
+#   - 特性: 自动校验 SHA256 / 随机高位端口 / 自动放行 TCP 防火墙 / 最小权限运行 / 支持落地出站
 # ==========================================
 
 # 脚本托管地址 (用于在线安装模式创建快捷指令)
@@ -45,6 +45,22 @@ is_valid_ipv4() {
     [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
     local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
     (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
+# URL 编码 (用于 outbound_proxy 用户名与密码)
+url_encode() {
+    local LC_ALL=C
+    local input="$1"
+    local i ch out=""
+    for (( i = 0; i < ${#input}; i++ )); do
+        ch="${input:i:1}"
+        case "$ch" in
+            [a-zA-Z0-9.~_-]) out+="$ch" ;;
+            *) printf -v ch '%%%02X' "'$ch"
+               out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
 }
 
 # URL-safe Base64 无填充编码 (符合 SIP002 规范)
@@ -259,14 +275,94 @@ apply_permissions() {
     fi
 }
 
-# 原子写入配置文件 (纯 TCP + aes-128-gcm)
+# 解析落地代理地址 (支持 socks5://, socks5h://, http://, https://，自动 URL 编码认证信息)
+parse_outbound_proxy_url() {
+    local input="$1"
+    input=$(printf '%s' "$input" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s|/+$||')
+
+    if [[ ! "$input" =~ ^(socks5h?|https?)://(.+)$ ]]; then
+        return 1
+    fi
+
+    local scheme="${BASH_REMATCH[1]}"
+    local rest="${BASH_REMATCH[2]}"
+    [[ "$scheme" == "socks5h" ]] && scheme="socks5"
+
+    local auth_part="" host_port=""
+    local user="" pass="" host="" port=""
+
+    if [[ "$rest" == *@* ]]; then
+        auth_part="${rest%@*}"
+        host_port="${rest##*@}"
+        if [[ "$auth_part" != *:* ]]; then
+            return 1
+        fi
+        user="${auth_part%%:*}"
+        pass="${auth_part#*:}"
+        if [[ -z "$user" || -z "$pass" ]]; then
+            return 1
+        fi
+    else
+        host_port="$rest"
+    fi
+
+    local is_ipv6=0
+    if [[ "$host_port" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+        is_ipv6=1
+    elif [[ "$host_port" =~ ^([^:]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+
+    if [[ -z "$host" ]] || ! is_valid_port "$port"; then
+        return 1
+    fi
+    port="$((10#$port))"
+
+    if [[ "$user" =~ [[:space:][:cntrl:]] ]] || \
+       [[ "$pass" =~ [[:space:][:cntrl:]] ]] || \
+       [[ "$host" =~ [\"\'\\[:space:][:cntrl:]/?#] ]]; then
+        return 1
+    fi
+    if (( is_ipv6 )) && [[ "$host" != *:* ]]; then
+        return 1
+    fi
+
+    local url_host="$host"
+    if (( is_ipv6 )); then
+        url_host="[${host}]"
+    fi
+
+    if [[ -n "$user" ]]; then
+        local enc_user enc_pass
+        enc_user=$(url_encode "$user")
+        enc_pass=$(url_encode "$pass")
+        PARSED_OUTBOUND_URL="${scheme}://${enc_user}:${enc_pass}@${url_host}:${port}"
+    else
+        PARSED_OUTBOUND_URL="${scheme}://${url_host}:${port}"
+    fi
+    return 0
+}
+
+# 原子写入配置文件 (纯 TCP + aes-128-gcm，可选 outbound_proxy 落地)
 write_config() {
     local port="$1"
     local password="$2"
+    local outbound_proxy="${3:-}"
     local listen_addr
     listen_addr=$(get_listen_addr)
     local esc_pass
     esc_pass=$(json_escape "$password")
+    local outbound_line=""
+    if [[ -n "$outbound_proxy" ]]; then
+        local esc_outbound
+        esc_outbound=$(json_escape "$outbound_proxy")
+        outbound_line=","$'\n'"    \"outbound_proxy\": \"${esc_outbound}\""
+    fi
 
     mkdir -p "$CONFIG_DIR"
     local tmp_file
@@ -285,7 +381,7 @@ write_config() {
     "method": "${SS_METHOD}",
     "mode": "tcp_only",
     "timeout": 300,
-    "fast_open": false
+    "fast_open": false${outbound_line}
 }
 EOF
     ) || {
@@ -478,12 +574,36 @@ get_config_password() {
     ' "$CONFIG_FILE"
 }
 
+# 从 JSON 配置读取 outbound_proxy (支持转义字符)
+get_config_outbound_proxy() {
+    [[ -f "$CONFIG_FILE" ]] || return 1
+    awk '
+        match($0, /"outbound_proxy"[[:space:]]*:[[:space:]]*"/) {
+            s = substr($0, RSTART + RLENGTH)
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\" && i < length(s)) {
+                    i++
+                    out = out substr(s, i, 1)
+                } else if (c == "\"") {
+                    print out
+                    exit
+                } else {
+                    out = out c
+                }
+            }
+        }
+    ' "$CONFIG_FILE"
+}
+
 # 读取并校验当前配置参数
 load_current_creds() {
     CURRENT_PORT=$(get_config_port)
     CURRENT_PASS=$(get_config_password)
     CURRENT_METHOD=$(get_config_method)
     CURRENT_METHOD="${CURRENT_METHOD:-$SS_METHOD}"
+    CURRENT_OUTBOUND=$(get_config_outbound_proxy)
     if ! is_valid_port "$CURRENT_PORT" || [[ -z "$CURRENT_PASS" ]]; then
         echo -e "${RED}错误：无法从 ${CONFIG_FILE} 正确解析当前端口或密码，已中止修改以避免损坏配置！${PLAIN}"
         return 1
@@ -528,7 +648,7 @@ restart_service() {
 
 # 安装 Shadowsocks
 install_ss() {
-    local old_port=""
+    local old_port="" old_outbound=""
     if [[ -f "$CONFIG_FILE" || -f "$SS_BIN" ]]; then
         local confirm
         read -rp "检测到已安装 Shadowsocks，重装将覆盖现有端口和密码，是否继续？[y/N]: " confirm
@@ -537,6 +657,10 @@ install_ss() {
             return 0
         fi
         old_port=$(get_config_port)
+        old_outbound=$(get_config_outbound_proxy)
+        if [[ -n "$old_outbound" ]]; then
+            echo -e "${YELLOW}提示：将保留现有落地配置 (${old_outbound})，如需清除请在菜单选 5。${PLAIN}"
+        fi
     fi
 
     install_dependencies || {
@@ -553,7 +677,7 @@ install_ss() {
     port=$(get_random_port)
     password=$(get_random_pass)
 
-    write_config "$port" "$password" || return 1
+    write_config "$port" "$password" "$old_outbound" || return 1
     write_service_file
     open_firewall_port "$port"
 
@@ -578,11 +702,12 @@ show_config() {
         return 1
     fi
 
-    local port password method ip display_ip link_host userinfo ss_link status_text
+    local port password method outbound ip display_ip link_host userinfo ss_link status_text landing_text
     port=$(get_config_port)
     password=$(get_config_password)
     method=$(get_config_method)
     method="${method:-$SS_METHOD}"
+    outbound=$(get_config_outbound_proxy)
     ip=$(get_ip)
     display_ip="${ip:-<服务器IP>}"
     link_host="$display_ip"
@@ -594,6 +719,12 @@ show_config() {
         status_text="${GREEN}运行中${PLAIN}"
     else
         status_text="${RED}未运行${PLAIN}"
+    fi
+
+    if [[ -n "$outbound" ]]; then
+        landing_text="${GREEN}${outbound}${PLAIN}"
+    else
+        landing_text="${YELLOW}直连 (未配置落地 IP)${PLAIN}"
     fi
 
     userinfo=$(base64url_encode "${method}:${password}")
@@ -608,6 +739,7 @@ show_config() {
     echo -e "加密方式: ${GREEN}${method}${PLAIN}"
     echo -e "传输模式: ${GREEN}纯 TCP (tcp_only)${PLAIN}"
     echo -e "密码    : ${GREEN}${password}${PLAIN}"
+    echo -e "落地出站: ${landing_text}"
     echo -e "========================================"
     echo -e "SIP002 分享链接 (复制导入客户端):"
     echo -e "${YELLOW}${ss_link}${PLAIN}"
@@ -639,7 +771,7 @@ change_port() {
         return 1
     }
 
-    if ! write_config "$new_port" "$CURRENT_PASS"; then
+    if ! write_config "$new_port" "$CURRENT_PASS" "$CURRENT_OUTBOUND"; then
         restore_config
         return 1
     fi
@@ -684,7 +816,7 @@ change_password() {
         return 1
     }
 
-    if ! write_config "$CURRENT_PORT" "$new_pass"; then
+    if ! write_config "$CURRENT_PORT" "$new_pass" "$CURRENT_OUTBOUND"; then
         restore_config
         return 1
     fi
@@ -692,6 +824,72 @@ change_password() {
     if restart_service; then
         cleanup_backup
         echo -e "${GREEN}密码已修改为: ${new_pass}${PLAIN}"
+        show_config
+    else
+        echo -e "${YELLOW}正在回滚至原配置...${PLAIN}"
+        restore_config
+        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# 设置或清除落地出站 (outbound_proxy: SOCKS5 / HTTP / HTTPS)
+manage_landing_ip() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo -e "${RED}配置文件不存在，请先安装！${PLAIN}"
+        return 1
+    fi
+
+    load_current_creds || return 1
+
+    echo -e "\n----------------------------------------"
+    if [[ -n "$CURRENT_OUTBOUND" ]]; then
+        echo -e "当前落地出站: ${GREEN}${CURRENT_OUTBOUND}${PLAIN}"
+    else
+        echo -e "当前落地出站: ${YELLOW}直连 (未配置落地 IP)${PLAIN}"
+    fi
+    echo -e "----------------------------------------"
+    echo -e "请输入落地代理地址 (支持 socks5 / http / https)，例如:"
+    echo -e "  ${GREEN}socks5://user:pass@1.2.3.4:1080${PLAIN}"
+    echo -e "  ${GREEN}socks5://1.2.3.4:1080${PLAIN} (无认证)"
+    echo -e "  ${GREEN}http://user:pass@1.2.3.4:8080${PLAIN}"
+    echo -e "提示: 用户名/密码直接填原始内容 (特殊字符自动 URL 编码)"
+    echo -e "提示: 输入 ${YELLOW}clear${PLAIN} 或 ${YELLOW}0${PLAIN} 恢复默认直连，直接回车取消。"
+
+    local input
+    read -rp "落地地址: " input || return 0
+    if [[ -z "$input" ]]; then
+        echo -e "${YELLOW}已取消修改。${PLAIN}"
+        return 0
+    fi
+
+    local new_outbound=""
+    if [[ "$input" == "clear" || "$input" == "0" ]]; then
+        new_outbound=""
+    elif parse_outbound_proxy_url "$input"; then
+        new_outbound="$PARSED_OUTBOUND_URL"
+    else
+        echo -e "${RED}格式无效！请按 socks5://[user:pass@]IP:端口 或 http(s)://[user:pass@]IP:端口 输入。${PLAIN}"
+        return 1
+    fi
+
+    backup_config || {
+        echo -e "${RED}备份现有配置失败，已中止修改！${PLAIN}"
+        return 1
+    }
+
+    if ! write_config "$CURRENT_PORT" "$CURRENT_PASS" "$new_outbound"; then
+        restore_config
+        return 1
+    fi
+
+    if restart_service; then
+        cleanup_backup
+        if [[ -z "$new_outbound" ]]; then
+            echo -e "${GREEN}已清除落地 IP，恢复默认直连并重启 Shadowsocks！${PLAIN}"
+        else
+            echo -e "${GREEN}落地出站已设置为 ${new_outbound} 并重启 Shadowsocks！${PLAIN}"
+        fi
         show_config
     else
         echo -e "${YELLOW}正在回滚至原配置...${PLAIN}"
@@ -743,8 +941,11 @@ get_status_banner() {
 menu() {
     while true; do
         clear
-        local cur_port=""
-        [[ -f "$CONFIG_FILE" ]] && cur_port=$(get_config_port)
+        local cur_port="" cur_outbound=""
+        if [[ -f "$CONFIG_FILE" ]]; then
+            cur_port=$(get_config_port)
+            cur_outbound=$(get_config_outbound_proxy)
+        fi
         echo -e "#############################################"
         echo -e "#   Shadowsocks 一键管理脚本 (aes-128-gcm)  #"
         echo -e "#############################################"
@@ -752,38 +953,45 @@ menu() {
         if [[ -n "$cur_port" ]]; then
             echo -e " 监听端口: ${GREEN}${cur_port}${PLAIN} (TCP / ${SS_METHOD})"
         fi
+        if [[ -n "$cur_outbound" ]]; then
+            echo -e " 落地出站: ${GREEN}${cur_outbound}${PLAIN}"
+        else
+            echo -e " 落地出站: ${YELLOW}直连${PLAIN}"
+        fi
         echo -e "---------------------------------------------"
         echo -e " 1. 安装 Shadowsocks"
         echo -e " 2. 查看当前配置 / 分享链接"
         echo -e " 3. 修改端口"
         echo -e " 4. 修改密码"
-        echo -e " 5. 重启服务"
-        echo -e " 6. 卸载 Shadowsocks"
+        echo -e " 5. 设置 / 清除落地 IP (SOCKS5 / HTTP)"
+        echo -e " 6. 重启服务"
+        echo -e " 7. 卸载 Shadowsocks"
         echo -e " 0. 退出"
         echo -e "#############################################"
         echo -e " 提示: 输入 ${GREEN}ssmgr${PLAIN} 可随时调出此菜单"
         echo -e "#############################################"
 
-        read -rp "请选择 [0-6]: " choice || exit 0
+        read -rp "请选择 [0-7]: " choice || exit 0
         case "$choice" in
             1) install_ss ;;
             2) show_config ;;
             3) change_port ;;
             4) change_password ;;
-            5)
+            5) manage_landing_ip ;;
+            6)
                 if [[ ! -f "$CONFIG_FILE" ]]; then
                     echo -e "${RED}尚未安装 Shadowsocks！${PLAIN}"
                 elif restart_service; then
                     echo -e "${GREEN}服务已重启。${PLAIN}"
                 fi
                 ;;
-            6)
+            7)
                 if uninstall_ss; then
                     exit 0
                 fi
                 ;;
             0) exit 0 ;;
-            *) echo -e "${RED}无效输入，请输入 0-6。${PLAIN}" ;;
+            *) echo -e "${RED}无效输入，请输入 0-7。${PLAIN}" ;;
         esac
 
         read -rp "按回车键返回主菜单..." _ || exit 0

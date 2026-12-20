@@ -47,6 +47,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 - **轻量简洁**：基于官方 `shadowsocks-rust` 静态 `musl` 二进制，安装时自动进行 **SHA256 校验**。
 - **固定精简配置**：默认采用 **`aes-128-gcm`** + **纯 TCP (`tcp_only`)**，随机生成高位端口 (`10000-65000`) 与 16 位强密码。
 - **自动双栈适配**：根据系统 IPv6 状态自动监听 `::` 或 `0.0.0.0`。
+- **支持落地 IP (`outbound_proxy`)**：基于 `shadowsocks-rust` 原生链式出站，菜单可随时设置/清除 `socks5://`、`http://`、`https://` 落地（用户名/密码特殊字符自动 URL 编码）。
 - **最小权限隔离**：使用独立服务名 `shadowsocks-rust` 与专用无登录用户 `ssrust` 运行。
 - **自动放行防火墙**：自动放行 **TCP** 端口（互斥支持 `ufw`、`firewalld`、`iptables`/`ip6tables`），改端口或卸载时自动清理旧规则。
 - **快捷管理**：安装后输入 `ssmgr` 即可随时呼出管理菜单（避免与系统 `ss` 命令冲突）。
