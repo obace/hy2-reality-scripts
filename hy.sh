@@ -32,37 +32,107 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# 安装依赖
+# 校验端口号 (1-65535，安全避免前导零八进制解析)
+is_valid_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
+# URL 编码 (用于分享链接中的密码等字段)
+url_encode() {
+    local LC_ALL=C
+    local input="$1"
+    local i ch out=""
+    for (( i = 0; i < ${#input}; i++ )); do
+        ch="${input:i:1}"
+        case "$ch" in
+            [a-zA-Z0-9.~_-]) out+="$ch" ;;
+            *) printf -v ch '%%%02X' "'$ch"
+               out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# 校验 IPv4 地址
+is_valid_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
+    (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
+# 安装依赖 (仅安装缺失项)
 install_dependencies() {
-    echo -e "${YELLOW}正在检查并安装依赖...${PLAIN}"
-    if [[ -f /etc/redhat-release ]]; then
+    local missing=()
+    command -v curl >/dev/null 2>&1 || missing+=(curl)
+    command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+    command -v shuf >/dev/null 2>&1 || missing+=(coreutils)
+    if [[ ! -f /etc/ssl/certs/ca-certificates.crt && ! -f /etc/pki/tls/certs/ca-bundle.crt ]]; then
+        missing+=(ca-certificates)
+    fi
+
+    if (( ${#missing[@]} == 0 )); then
+        return 0
+    fi
+
+    echo -e "${YELLOW}正在检查并安装缺失依赖: ${missing[*]}...${PLAIN}"
+    local os_info=""
+    [[ -f /etc/os-release ]] && os_info=$(cat /etc/os-release)
+
+    if [[ -f /etc/redhat-release ]] || echo "$os_info" | grep -qiE '^(ID|ID_LIKE)=.*(rhel|centos|fedora|rocky|almalinux)'; then
         if command -v dnf >/dev/null 2>&1; then
-            dnf install -y curl wget openssl ca-certificates || return 1
+            dnf install -y "${missing[@]}" || return 1
         else
-            yum install -y curl wget openssl ca-certificates || return 1
+            yum install -y "${missing[@]}" || return 1
         fi
-    elif grep -qiE "debian|ubuntu" /etc/os-release 2>/dev/null || [[ -f /etc/debian_version ]]; then
-        apt-get update -y && apt-get install -y curl wget openssl ca-certificates || return 1
+    elif echo "$os_info" | grep -qiE '^(ID|ID_LIKE)=.*(debian|ubuntu)' || [[ -f /etc/debian_version ]]; then
+        apt-get update -y && apt-get install -y "${missing[@]}" || return 1
     else
         echo -e "${RED}不支持的操作系统，请使用 CentOS、Debian 或 Ubuntu。${PLAIN}"
         return 1
     fi
 }
 
-# 生成随机端口 (10000-65000)
-get_random_port() {
-    shuf -i 10000-65000 -n 1
+# 检查 UDP 端口是否已被占用
+is_udp_port_in_use() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -Huln 2>/dev/null | awk '{print $5}' | grep -qE "[:.]${port}$"
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -uln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$"
+    else
+        return 1
+    fi
 }
 
-# 生成随机密码 (16位字母数字)
+# 生成随机未占用 UDP 端口 (10000-65000)
+get_random_port() {
+    local port attempt
+    for (( attempt = 0; attempt < 20; attempt++ )); do
+        port=$(shuf -i 10000-65000 -n 1)
+        if ! is_udp_port_in_use "$port"; then
+            echo "$port"
+            return 0
+        fi
+    done
+    echo "$port"
+}
+
+# 生成随机密码 (16位字母数字，兼容 pipefail)
 get_random_pass() {
-    tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16
+    local pass="" chunk
+    while (( ${#pass} < 16 )); do
+        chunk=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')
+        pass+="$chunk"
+    done
+    printf '%s\n' "${pass:0:16}"
 }
 
 # 解析 SOCKS5 落地地址
 parse_socks5_url() {
     local input="$1"
-    input=$(echo "$input" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s|/+$||')
+    input=$(printf '%s' "$input" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s|/+$||')
 
     if [[ ! "$input" =~ ^socks5h?://(.+)$ ]]; then
         return 1
@@ -80,13 +150,18 @@ parse_socks5_url() {
         fi
         user="${auth_part%%:*}"
         pass="${auth_part#*:}"
+        if [[ -z "$user" || -z "$pass" ]]; then
+            return 1
+        fi
     else
         host_port="$rest"
     fi
 
+    local is_ipv6=0
     if [[ "$host_port" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
+        is_ipv6=1
     elif [[ "$host_port" =~ ^([^:]+):([0-9]+)$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
@@ -94,14 +169,32 @@ parse_socks5_url() {
         return 1
     fi
 
-    if [[ -z "$host" ]] || (( port < 1 || port > 65535 )); then
+    if [[ -z "$host" ]] || ! is_valid_port "$port"; then
         return 1
     fi
-    if [[ "$user" =~ [\"\'\\[:space:]] ]] || [[ "$pass" =~ [\"\'\\[:space:]] ]] || [[ "$host" =~ [\"\'\\[:space:]] ]]; then
+    # 拒绝前导零导致的歧义，规范化为十进制端口
+    port="$((10#$port))"
+
+    # 拒绝控制字符、引号、反斜杠、空白，以及 host 中非法的路径/查询/锚点字符
+    if [[ "$user" =~ [\"\'\\[:space:][:cntrl:]] ]] || \
+       [[ "$pass" =~ [\"\'\\[:space:][:cntrl:]] ]] || \
+       [[ "$host" =~ [\"\'\\[:space:][:cntrl:]/?#] ]]; then
+        return 1
+    fi
+    if (( is_ipv6 )) && [[ "$host" != *:* ]]; then
         return 1
     fi
 
-    PARSED_SOCKS_URL="socks5://${rest}"
+    local display_host="$host"
+    if (( is_ipv6 )); then
+        display_host="[${host}]"
+    fi
+
+    if [[ -n "$user" ]]; then
+        PARSED_SOCKS_URL="socks5://${user}:${pass}@${display_host}:${port}"
+    else
+        PARSED_SOCKS_URL="socks5://${display_host}:${port}"
+    fi
     PARSED_SOCKS_USER="$user"
     PARSED_SOCKS_PASS="$pass"
     PARSED_SOCKS_HOST="$host"
@@ -109,29 +202,53 @@ parse_socks5_url() {
     return 0
 }
 
-# 加载落地 IP 配置
+# 安全加载落地 IP 配置 (不使用 source，避免 $ 展开与命令注入)
 load_landing() {
     SOCKS_URL=""
     SOCKS_USER=""
     SOCKS_PASS=""
     SOCKS_HOST=""
     SOCKS_PORT=""
-    if [[ -f "$LANDING_FILE" ]]; then
-        # shellcheck disable=SC1090
-        source "$LANDING_FILE"
-    fi
+    [[ -f "$LANDING_FILE" ]] || return 0
+
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        # 兼容旧版本带外层双引号/单引号的 landing.env
+        if (( ${#val} >= 2 )); then
+            if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]] || \
+               [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+                val="${val:1:${#val}-2}"
+            fi
+        fi
+        case "$key" in
+            SOCKS_URL)  SOCKS_URL="$val" ;;
+            SOCKS_USER) SOCKS_USER="$val" ;;
+            SOCKS_PASS) SOCKS_PASS="$val" ;;
+            SOCKS_HOST) SOCKS_HOST="$val" ;;
+            SOCKS_PORT) SOCKS_PORT="$val" ;;
+        esac
+    done < "$LANDING_FILE"
 }
 
-# 保存落地 IP 配置
+# 安全保存落地 IP 配置 (原子写入，避免 $ 展开与权限窗口)
 save_landing() {
     mkdir -p "$CONFIG_DIR"
-    cat > "$LANDING_FILE" <<EOF
-SOCKS_URL="$1"
-SOCKS_USER="$2"
-SOCKS_PASS="$3"
-SOCKS_HOST="$4"
-SOCKS_PORT="$5"
-EOF
+    local tmp_file
+    tmp_file=$(mktemp "${CONFIG_DIR}/.landing.env.XXXXXX") || return 1
+    (
+        umask 077
+        printf 'SOCKS_URL=%s\n' "$1"
+        printf 'SOCKS_USER=%s\n' "$2"
+        printf 'SOCKS_PASS=%s\n' "$3"
+        printf 'SOCKS_HOST=%s\n' "$4"
+        printf 'SOCKS_PORT=%s\n' "$5"
+    ) > "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+    chmod 600 "$tmp_file"
+    chown root:root "$tmp_file" 2>/dev/null || true
+    mv -f "$tmp_file" "$LANDING_FILE"
 }
 
 # 生成自签名证书 (CN + SAN=bing.com)
@@ -139,8 +256,12 @@ generate_cert() {
     echo -e "${YELLOW}正在生成自签名证书 (域名: bing.com)...${PLAIN}"
     mkdir -p "$CONFIG_DIR"
 
-    local openssl_conf
-    openssl_conf=$(mktemp)
+    local openssl_conf err_out rc
+    openssl_conf=$(mktemp) || {
+        echo -e "${RED}创建临时文件失败！${PLAIN}"
+        return 1
+    }
+
     cat > "$openssl_conf" <<EOF
 [req]
 default_bits = 2048
@@ -166,14 +287,19 @@ subjectAltName = @alt_names
 DNS.1 = bing.com
 EOF
 
-    openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-        -keyout "$KEY_FILE" -out "$CERT_FILE" \
-        -config "$openssl_conf" -extensions v3_req >/dev/null 2>&1
-    local rc=$?
+    # 使用 umask 077 避免私钥刚创建时短暂全局可读
+    err_out=$( (
+        umask 077
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$KEY_FILE" -out "$CERT_FILE" \
+            -config "$openssl_conf" -extensions v3_req
+    ) 2>&1 >/dev/null )
+    rc=$?
     rm -f "$openssl_conf"
 
     if [[ $rc -ne 0 || ! -s "$CERT_FILE" || ! -s "$KEY_FILE" ]]; then
         echo -e "${RED}自签名证书生成失败！${PLAIN}"
+        [[ -n "$err_out" ]] && echo -e "${RED}${err_out}${PLAIN}"
         return 1
     fi
 
@@ -184,28 +310,50 @@ EOF
 # 设置配置目录及证书权限 (优先使用 hysteria 用户最小权限)
 apply_permissions() {
     if id hysteria >/dev/null 2>&1; then
-        chown -R hysteria:hysteria "$CONFIG_DIR"
+        chown hysteria:hysteria "$CONFIG_DIR"
         chmod 750 "$CONFIG_DIR"
-        [[ -f "$CERT_FILE" ]] && chmod 644 "$CERT_FILE"
-        [[ -f "$KEY_FILE" ]] && chmod 640 "$KEY_FILE"
-        [[ -f "$CONFIG_FILE" ]] && chmod 640 "$CONFIG_FILE"
-        [[ -f "$LANDING_FILE" ]] && chmod 600 "$LANDING_FILE"
+        if [[ -f "$CERT_FILE" ]]; then
+            chown hysteria:hysteria "$CERT_FILE"
+            chmod 644 "$CERT_FILE"
+        fi
+        if [[ -f "$KEY_FILE" ]]; then
+            chown hysteria:hysteria "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+        fi
+        if [[ -f "$CONFIG_FILE" ]]; then
+            chown hysteria:hysteria "$CONFIG_FILE"
+            chmod 600 "$CONFIG_FILE"
+        fi
     else
         chmod 755 "$CONFIG_DIR"
         [[ -f "$CERT_FILE" ]] && chmod 644 "$CERT_FILE"
         [[ -f "$KEY_FILE" ]] && chmod 600 "$KEY_FILE"
         [[ -f "$CONFIG_FILE" ]] && chmod 600 "$CONFIG_FILE"
-        [[ -f "$LANDING_FILE" ]] && chmod 600 "$LANDING_FILE"
+    fi
+
+    # landing.env 仅由 root 脚本读取
+    if [[ -f "$LANDING_FILE" ]]; then
+        chown root:root "$LANDING_FILE" 2>/dev/null || true
+        chmod 600 "$LANDING_FILE"
     fi
 }
 
-# 写入配置文件
+# 原子写入配置文件
 write_config() {
     local port="$1"
     local password="$2"
+    mkdir -p "$CONFIG_DIR"
     load_landing
 
-    cat > "$CONFIG_FILE" <<EOF
+    local tmp_file
+    tmp_file=$(mktemp "${CONFIG_DIR}/.config.yaml.XXXXXX") || {
+        echo -e "${RED}创建临时配置文件失败！${PLAIN}"
+        return 1
+    }
+
+    (
+        umask 077
+        cat > "$tmp_file" <<EOF
 listen: :$port
 
 tls:
@@ -223,14 +371,14 @@ masquerade:
     rewriteHost: true
 EOF
 
-    if [[ -n "$SOCKS_HOST" && -n "$SOCKS_PORT" ]]; then
-        local addr
-        if [[ "$SOCKS_HOST" == *:* ]]; then
-            addr="[${SOCKS_HOST}]:${SOCKS_PORT}"
-        else
-            addr="${SOCKS_HOST}:${SOCKS_PORT}"
-        fi
-        cat >> "$CONFIG_FILE" <<EOF
+        if [[ -n "$SOCKS_HOST" && -n "$SOCKS_PORT" ]]; then
+            local addr
+            if [[ "$SOCKS_HOST" == *:* ]]; then
+                addr="[${SOCKS_HOST}]:${SOCKS_PORT}"
+            else
+                addr="${SOCKS_HOST}:${SOCKS_PORT}"
+            fi
+            cat >> "$tmp_file" <<EOF
 
 outbounds:
   - name: socks_landing
@@ -238,86 +386,246 @@ outbounds:
     socks5:
       addr: "$addr"
 EOF
-        if [[ -n "$SOCKS_USER" ]]; then
-            cat >> "$CONFIG_FILE" <<EOF
+            if [[ -n "$SOCKS_USER" && -n "$SOCKS_PASS" ]]; then
+                cat >> "$tmp_file" <<EOF
       username: "$SOCKS_USER"
       password: "$SOCKS_PASS"
 EOF
+            fi
         fi
-    fi
+    ) || {
+        rm -f "$tmp_file"
+        echo -e "${RED}写入配置文件失败！${PLAIN}"
+        return 1
+    }
 
+    mv -f "$tmp_file" "$CONFIG_FILE"
     apply_permissions
 }
 
-# 放行防火墙 UDP 端口
+# 放行防火墙 UDP 端口 (互斥检测防火墙后端，避免重复污染规则)
 open_firewall_port() {
     local port="$1"
+    is_valid_port "$port" || return 1
     echo -e "${YELLOW}正在放行防火墙 UDP 端口 ($port)...${PLAIN}"
 
-    if command -v ufw >/dev/null 2>&1; then
-        ufw allow "$port/udp" >/dev/null 2>&1
-        if ufw status 2>/dev/null | grep -qi "Status: active"; then
-            ufw reload >/dev/null 2>&1
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        if ! ufw allow "$port/udp" >/dev/null 2>&1; then
+            echo -e "${YELLOW}警告：ufw 放行 UDP $port 失败，请手动检查。${PLAIN}"
         fi
-    fi
-
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-        firewall-cmd --zone=public --add-port="$port/udp" --permanent >/dev/null 2>&1
-        firewall-cmd --reload >/dev/null 2>&1
-    fi
-
-    if command -v iptables >/dev/null 2>&1; then
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+        if ! firewall-cmd --add-port="$port/udp" --permanent >/dev/null 2>&1 || \
+           ! firewall-cmd --reload >/dev/null 2>&1; then
+            echo -e "${YELLOW}警告：firewalld 放行 UDP $port 失败，请手动检查。${PLAIN}"
+        fi
+    elif command -v iptables >/dev/null 2>&1; then
         iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null
+            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || \
+            echo -e "${YELLOW}警告：iptables 放行 UDP $port 失败，请手动检查。${PLAIN}"
+        if command -v ip6tables >/dev/null 2>&1; then
+            ip6tables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || \
+                ip6tables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+        fi
+        if command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || true
+        else
+            echo -e "${YELLOW}提示：如需重启后保留 iptables 规则，请安装 netfilter-persistent 或手动保存规则。${PLAIN}"
+        fi
+    elif command -v nft >/dev/null 2>&1; then
+        echo -e "${YELLOW}提示：检测到 nftables，未自动修改规则表，请确认已放行 UDP $port。${PLAIN}"
+    fi
+}
+
+# 关闭旧的防火墙 UDP 端口
+close_firewall_port() {
+    local port="$1"
+    is_valid_port "$port" || return 0
+    echo -e "${YELLOW}正在清理旧防火墙 UDP 端口 ($port)...${PLAIN}"
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        ufw delete allow "$port/udp" >/dev/null 2>&1 || true
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+        if firewall-cmd --query-port="$port/udp" --permanent >/dev/null 2>&1; then
+            firewall-cmd --remove-port="$port/udp" --permanent >/dev/null 2>&1 || true
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        fi
+    elif command -v iptables >/dev/null 2>&1; then
+        while iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do
+            iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || break
+        done
+        if command -v ip6tables >/dev/null 2>&1; then
+            while ip6tables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; do
+                ip6tables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || break
+            done
+        fi
+        if command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || true
+        fi
     fi
 }
 
 # 创建快捷指令 (hy2)
 create_shortcut() {
     echo -e "${YELLOW}正在创建快捷指令 'hy2'...${PLAIN}"
-    if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
-        cp -f "$0" "$SHORTCUT_BIN" && chmod +x "$SHORTCUT_BIN"
-        rm -f "$LEGACY_SHORTCUT_BIN"
-        echo -e "${GREEN}快捷指令创建成功！以后输入 hy2 即可管理。${PLAIN}"
-    elif curl -fsSL --max-time 15 "$SCRIPT_URL" -o "$SHORTCUT_BIN"; then
-        chmod +x "$SHORTCUT_BIN"
-        rm -f "$LEGACY_SHORTCUT_BIN"
-        echo -e "${GREEN}快捷指令创建成功！以后输入 hy2 即可管理。${PLAIN}"
-    else
-        echo -e "${YELLOW}警告：快捷指令下载失败，不影响当前服务使用。${PLAIN}"
+
+    if [[ -f "$0" && -s "$0" && "$0" != "bash" && "$0" != "-bash" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
+        if [[ -e "$SHORTCUT_BIN" && "$0" -ef "$SHORTCUT_BIN" ]]; then
+            chmod +x "$SHORTCUT_BIN" 2>/dev/null || true
+            rm -f "$LEGACY_SHORTCUT_BIN"
+            echo -e "${GREEN}快捷指令 'hy2' 已是当前脚本，无需重复创建。${PLAIN}"
+            return 0
+        fi
+        if cp -f "$0" "$SHORTCUT_BIN" && chmod +x "$SHORTCUT_BIN"; then
+            rm -f "$LEGACY_SHORTCUT_BIN"
+            echo -e "${GREEN}快捷指令创建成功！以后输入 hy2 即可管理。${PLAIN}"
+            return 0
+        else
+            echo -e "${YELLOW}警告：复制快捷指令失败，不影响当前服务使用。${PLAIN}"
+            return 1
+        fi
     fi
+
+    local tmp_file
+    tmp_file=$(mktemp) || {
+        echo -e "${YELLOW}警告：创建临时文件失败，跳过快捷指令下载。${PLAIN}"
+        return 1
+    }
+    if curl -fsSL --max-time 15 "$SCRIPT_URL" -o "$tmp_file" && [[ -s "$tmp_file" ]]; then
+        chmod +x "$tmp_file"
+        mv -f "$tmp_file" "$SHORTCUT_BIN"
+        rm -f "$LEGACY_SHORTCUT_BIN"
+        echo -e "${GREEN}快捷指令创建成功！以后输入 hy2 即可管理。${PLAIN}"
+        return 0
+    fi
+
+    rm -f "$tmp_file"
+    echo -e "${YELLOW}警告：快捷指令下载失败，不影响当前服务使用。${PLAIN}"
+    return 1
+}
+
+# 下载并执行官方安装脚本 (避免 bash <(curl ...) 吞掉下载失败)
+run_official_installer() {
+    local tmp_script rc
+    tmp_script=$(mktemp) || return 1
+    if ! curl -fsSL --max-time 30 https://get.hy2.sh/ -o "$tmp_script" || [[ ! -s "$tmp_script" ]]; then
+        rm -f "$tmp_script"
+        return 1
+    fi
+    bash "$tmp_script" "$@"
+    rc=$?
+    rm -f "$tmp_script"
+    return $rc
 }
 
 # 获取公网 IPv4
 get_ip() {
     local ip
-    ip=$(curl -s4 --max-time 5 ipv4.icanhazip.com | tr -d '[:space:]')
-    if [[ -z "$ip" ]]; then
-        ip=$(curl -s4 --max-time 5 ifconfig.me | tr -d '[:space:]')
+    ip=$(curl -fs4 --max-time 5 ipv4.icanhazip.com 2>/dev/null | tr -d '[:space:]')
+    if ! is_valid_ipv4 "$ip"; then
+        ip=$(curl -fs4 --max-time 5 ifconfig.me 2>/dev/null | tr -d '[:space:]')
     fi
-    echo "$ip"
+    if is_valid_ipv4 "$ip"; then
+        echo "$ip"
+    fi
 }
 
-# 从配置文件读取端口
+# 从配置文件读取端口 (兼容引号、IPv6 及行内注释)
 get_config_port() {
-    sed -nE 's/^[[:space:]]*listen:[[:space:]]*.*:([0-9]+)[[:space:]]*(#.*)?$/\1/p' "$CONFIG_FILE" | head -n 1
+    [[ -f "$CONFIG_FILE" ]] || return 1
+    local port
+    port=$(awk '
+        /^[[:space:]]*listen:[[:space:]]*/ {
+            line = $0
+            sub(/^[[:space:]]*listen:[[:space:]]*/, "", line)
+            sub(/[[:space:]]+#.*$/, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            if (length(line) >= 2) {
+                fc = substr(line, 1, 1)
+                lc = substr(line, length(line), 1)
+                if ((fc == "\"" && lc == "\"") || (fc == sprintf("%c", 39) && lc == sprintf("%c", 39))) {
+                    line = substr(line, 2, length(line) - 2)
+                }
+            }
+            if (match(line, /:[0-9]+$/)) {
+                print substr(line, RSTART + 1, RLENGTH - 1)
+                exit
+            }
+        }
+    ' "$CONFIG_FILE")
+    if is_valid_port "$port"; then
+        echo "$((10#$port))"
+    fi
 }
 
-# 从配置文件读取 auth 下的密码
+# 从配置文件读取 auth 下的密码 (兼容引号内 # 及行内注释)
 get_config_password() {
+    [[ -f "$CONFIG_FILE" ]] || return 1
     awk '
-        /^[[:alpha:]_]+:/ { in_auth = ($0 ~ /^auth:[[:space:]]*$/) }
+        /^[[:alpha:]_]+:[[:space:]]*(#.*)?$/ {
+            in_auth = ($0 ~ /^auth:[[:space:]]*(#.*)?$/)
+            next
+        }
         in_auth && /^[[:space:]]+password:[[:space:]]*/ {
-            sub(/^[[:space:]]+password:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*$/, "", $0)
-            if ((substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") ||
-                (substr($0, 1, 1) == sprintf("%c", 39) && substr($0, length($0), 1) == sprintf("%c", 39))) {
-                $0 = substr($0, 2, length($0) - 2)
+            val = $0
+            sub(/^[[:space:]]+password:[[:space:]]*/, "", val)
+            sub(/[[:space:]]*$/, "", val)
+            fc = substr(val, 1, 1)
+            sq = sprintf("%c", 39)
+            if (fc == "\"" || fc == sq) {
+                end = 0
+                for (i = 2; i <= length(val); i++) {
+                    c = substr(val, i, 1)
+                    if (fc == "\"" && c == "\\") { i++; continue }
+                    if (c == fc) { end = i; break }
+                }
+                if (end > 1) {
+                    print substr(val, 2, end - 2)
+                    exit
+                }
             }
-            print $0
+            sub(/[[:space:]]+#.*$/, "", val)
+            sub(/[[:space:]]*$/, "", val)
+            print val
             exit
         }
     ' "$CONFIG_FILE"
+}
+
+# 备份当前配置以便失败回滚
+backup_configs() {
+    BACKUP_CONFIG=""
+    BACKUP_LANDING=""
+    BACKUP_HAD_LANDING=0
+    if [[ -f "$CONFIG_FILE" ]]; then
+        BACKUP_CONFIG=$(mktemp) || return 1
+        cp -p "$CONFIG_FILE" "$BACKUP_CONFIG" || { rm -f "$BACKUP_CONFIG"; return 1; }
+    fi
+    if [[ -f "$LANDING_FILE" ]]; then
+        BACKUP_HAD_LANDING=1
+        BACKUP_LANDING=$(mktemp) || { rm -f "$BACKUP_CONFIG"; return 1; }
+        cp -p "$LANDING_FILE" "$BACKUP_LANDING" || { rm -f "$BACKUP_CONFIG" "$BACKUP_LANDING"; return 1; }
+    fi
+    return 0
+}
+
+restore_configs() {
+    if [[ -n "$BACKUP_CONFIG" && -f "$BACKUP_CONFIG" ]]; then
+        mv -f "$BACKUP_CONFIG" "$CONFIG_FILE"
+    fi
+    if (( BACKUP_HAD_LANDING )) && [[ -n "$BACKUP_LANDING" && -f "$BACKUP_LANDING" ]]; then
+        mv -f "$BACKUP_LANDING" "$LANDING_FILE"
+    else
+        rm -f "$LANDING_FILE"
+    fi
+    apply_permissions
+}
+
+cleanup_backups() {
+    [[ -n "$BACKUP_CONFIG" ]] && rm -f "$BACKUP_CONFIG"
+    [[ -n "$BACKUP_LANDING" ]] && rm -f "$BACKUP_LANDING"
+    BACKUP_CONFIG=""
+    BACKUP_LANDING=""
+    BACKUP_HAD_LANDING=0
 }
 
 # 重启服务并校验状态
@@ -335,13 +643,28 @@ restart_service() {
 
 # 安装 Hysteria 2
 install_hy2() {
+    local old_port=""
+    if [[ -f "$CONFIG_FILE" || -f "$HY2_BIN" ]]; then
+        local confirm
+        read -rp "检测到已安装 Hysteria 2，重装将覆盖现有端口、密码和证书，是否继续？[y/N]: " confirm
+        if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+            echo -e "${YELLOW}已取消重新安装。${PLAIN}"
+            return 0
+        fi
+        old_port=$(get_config_port)
+        load_landing
+        if [[ -n "$SOCKS_URL" ]]; then
+            echo -e "${YELLOW}提示：将保留现有落地配置 (${SOCKS_URL})，如需清除请在菜单选 5。${PLAIN}"
+        fi
+    fi
+
     install_dependencies || {
         echo -e "${RED}依赖安装失败，请检查软件源或网络连接！${PLAIN}"
         return 1
     }
 
     echo -e "${YELLOW}正在下载并安装 Hysteria 2 核心...${PLAIN}"
-    if ! bash <(curl -fsSL --max-time 30 https://get.hy2.sh/); then
+    if ! run_official_installer; then
         echo -e "${RED}Hysteria 2 官方脚本安装失败，请检查网络连接！${PLAIN}"
         return 1
     fi
@@ -353,12 +676,16 @@ install_hy2() {
     password=$(get_random_pass)
 
     generate_cert || return 1
-    write_config "$port" "$password"
+    write_config "$port" "$password" || return 1
     open_firewall_port "$port"
 
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
     if ! restart_service; then
         return 1
+    fi
+
+    if [[ -n "$old_port" && "$old_port" != "$port" ]]; then
+        close_firewall_port "$old_port"
     fi
 
     create_shortcut
@@ -374,11 +701,16 @@ show_config() {
     fi
 
     load_landing
-    local port password ip display_ip hy2_link status_text landing_text
+    local port password encoded_pass ip display_ip link_host hy2_link status_text landing_text
     port=$(get_config_port)
     password=$(get_config_password)
+    encoded_pass=$(url_encode "$password")
     ip=$(get_ip)
     display_ip="${ip:-<服务器IP>}"
+    link_host="$display_ip"
+    if [[ "$link_host" == *:* && "$link_host" != \[*\] ]]; then
+        link_host="[${link_host}]"
+    fi
 
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         status_text="${GREEN}运行中${PLAIN}"
@@ -403,11 +735,22 @@ show_config() {
     echo -e "落地出站: ${landing_text}"
     echo -e "========================================"
 
-    hy2_link="hy2://${password}@${display_ip}:${port}/?insecure=1&sni=bing.com#Hysteria2-Bing"
+    hy2_link="hy2://${encoded_pass}@${link_host}:${port}/?insecure=1&sni=bing.com#Hysteria2-Bing"
     echo -e "分享链接 (复制导入客户端):"
     echo -e "${YELLOW}${hy2_link}${PLAIN}"
     echo -e "========================================"
     echo -e "${YELLOW}注意：自签名证书需在客户端开启【允许不安全连接 / 跳过证书验证】。${PLAIN}\n"
+}
+
+# 读取并校验当前端口和密码
+load_current_creds() {
+    CURRENT_PORT=$(get_config_port)
+    CURRENT_PASS=$(get_config_password)
+    if ! is_valid_port "$CURRENT_PORT" || [[ -z "$CURRENT_PASS" ]]; then
+        echo -e "${RED}错误：无法从 ${CONFIG_FILE} 正确解析当前端口或密码，已中止修改以避免损坏配置！${PLAIN}"
+        return 1
+    fi
+    return 0
 }
 
 # 修改端口
@@ -417,23 +760,43 @@ change_port() {
         return 1
     fi
 
+    load_current_creds || return 1
+
     local new_port
     read -rp "请输入新端口 [1-65535] (留空则随机): " new_port
     if [[ -z "$new_port" ]]; then
         new_port=$(get_random_port)
-    elif [[ ! "$new_port" =~ ^[0-9]+$ ]] || (( new_port < 1 || new_port > 65535 )); then
+    elif ! is_valid_port "$new_port"; then
         echo -e "${RED}无效端口，请输入 1 到 65535 之间的数字！${PLAIN}"
         return 1
+    else
+        new_port="$((10#$new_port))"
     fi
 
-    local current_pass
-    current_pass=$(get_config_password)
-    write_config "$new_port" "$current_pass"
+    backup_configs || {
+        echo -e "${RED}备份现有配置失败，已中止修改！${PLAIN}"
+        return 1
+    }
+
+    if ! write_config "$new_port" "$CURRENT_PASS"; then
+        restore_configs
+        return 1
+    fi
     open_firewall_port "$new_port"
 
     if restart_service; then
+        cleanup_backups
+        if [[ "$CURRENT_PORT" != "$new_port" ]]; then
+            close_firewall_port "$CURRENT_PORT"
+        fi
         echo -e "${GREEN}端口已修改为: $new_port${PLAIN}"
         show_config
+    else
+        echo -e "${YELLOW}正在回滚至原配置 (端口: $CURRENT_PORT)...${PLAIN}"
+        restore_configs
+        [[ "$CURRENT_PORT" != "$new_port" ]] && close_firewall_port "$new_port"
+        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        return 1
     fi
 }
 
@@ -444,22 +807,36 @@ change_password() {
         return 1
     fi
 
+    load_current_creds || return 1
+
     local new_pass
     read -rp "请输入新密码 (留空则随机): " new_pass
     if [[ -z "$new_pass" ]]; then
         new_pass=$(get_random_pass)
-    elif [[ "$new_pass" =~ [[:space:]\"\'\\] ]]; then
-        echo -e "${RED}密码不能包含空格、引号或反斜杠！${PLAIN}"
+    elif [[ "$new_pass" =~ [[:space:][:cntrl:]\"\'\\] ]]; then
+        echo -e "${RED}密码不能包含空格、控制字符、引号或反斜杠！${PLAIN}"
         return 1
     fi
 
-    local current_port
-    current_port=$(get_config_port)
-    write_config "$current_port" "$new_pass"
+    backup_configs || {
+        echo -e "${RED}备份现有配置失败，已中止修改！${PLAIN}"
+        return 1
+    }
+
+    if ! write_config "$CURRENT_PORT" "$new_pass"; then
+        restore_configs
+        return 1
+    fi
 
     if restart_service; then
+        cleanup_backups
         echo -e "${GREEN}密码已修改为: $new_pass${PLAIN}"
         show_config
+    else
+        echo -e "${YELLOW}正在回滚至原配置...${PLAIN}"
+        restore_configs
+        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        return 1
     fi
 }
 
@@ -490,16 +867,27 @@ manage_landing_ip() {
         return 0
     fi
 
-    local current_port current_pass
-    current_port=$(get_config_port)
-    current_pass=$(get_config_password)
+    load_current_creds || return 1
 
     if [[ "$input" == "clear" || "$input" == "0" ]]; then
+        backup_configs || {
+            echo -e "${RED}备份现有配置失败，已中止修改！${PLAIN}"
+            return 1
+        }
         rm -f "$LANDING_FILE"
-        write_config "$current_port" "$current_pass"
+        if ! write_config "$CURRENT_PORT" "$CURRENT_PASS"; then
+            restore_configs
+            return 1
+        fi
         if restart_service; then
+            cleanup_backups
             echo -e "${GREEN}已清除落地 IP，恢复默认直连并重启 Hysteria 2！${PLAIN}"
             show_config
+        else
+            echo -e "${YELLOW}正在回滚至原配置...${PLAIN}"
+            restore_configs
+            systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+            return 1
         fi
         return 0
     fi
@@ -509,23 +897,49 @@ manage_landing_ip() {
         return 1
     fi
 
-    save_landing "$PARSED_SOCKS_URL" "$PARSED_SOCKS_USER" "$PARSED_SOCKS_PASS" "$PARSED_SOCKS_HOST" "$PARSED_SOCKS_PORT"
-    write_config "$current_port" "$current_pass"
+    backup_configs || {
+        echo -e "${RED}备份现有配置失败，已中止修改！${PLAIN}"
+        return 1
+    }
+
+    if ! save_landing "$PARSED_SOCKS_URL" "$PARSED_SOCKS_USER" "$PARSED_SOCKS_PASS" "$PARSED_SOCKS_HOST" "$PARSED_SOCKS_PORT" || \
+       ! write_config "$CURRENT_PORT" "$CURRENT_PASS"; then
+        restore_configs
+        return 1
+    fi
 
     if restart_service; then
+        cleanup_backups
         echo -e "${GREEN}落地 IP 已设置为 ${PARSED_SOCKS_URL} 并自动重启 Hysteria 2！${PLAIN}"
         show_config
+    else
+        echo -e "${YELLOW}正在回滚至原配置...${PLAIN}"
+        restore_configs
+        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+        return 1
     fi
 }
 
 # 卸载
 uninstall_hy2() {
+    local confirm
+    read -rp "确定要卸载 Hysteria 2 吗？此操作将删除服务、配置和快捷指令 [y/N]: " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}已取消卸载。${PLAIN}"
+        return 1
+    fi
+
+    local old_port=""
+    [[ -f "$CONFIG_FILE" ]] && old_port=$(get_config_port)
+
     echo -e "${YELLOW}正在卸载 Hysteria 2...${PLAIN}"
     systemctl stop "$SERVICE_NAME" 2>/dev/null
     systemctl disable "$SERVICE_NAME" 2>/dev/null
 
     # 优先使用官方卸载参数，失败时兜底手动清理
-    bash <(curl -fsSL --max-time 20 https://get.hy2.sh/) --remove 2>/dev/null || true
+    run_official_installer --remove 2>/dev/null || true
+
+    [[ -n "$old_port" ]] && close_firewall_port "$old_port"
 
     rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
     rm -f "/etc/systemd/system/${SERVICE_NAME}@.service"
@@ -535,6 +949,7 @@ uninstall_hy2() {
     userdel hysteria 2>/dev/null
     systemctl daemon-reload
     echo -e "${GREEN}卸载完成！${PLAIN}"
+    return 0
 }
 
 # 获取当前状态摘要
@@ -575,7 +990,7 @@ menu() {
         echo -e " 提示: 输入 ${GREEN}hy2${PLAIN} 可随时调出此菜单"
         echo -e "#############################################"
 
-        read -rp "请选择 [0-7]: " choice
+        read -rp "请选择 [0-7]: " choice || exit 0
         case "$choice" in
             1) install_hy2 ;;
             2) show_config ;;
@@ -590,14 +1005,15 @@ menu() {
                 fi
                 ;;
             7)
-                uninstall_hy2
-                exit 0
+                if uninstall_hy2; then
+                    exit 0
+                fi
                 ;;
             0) exit 0 ;;
             *) echo -e "${RED}无效输入，请输入 0-7。${PLAIN}" ;;
         esac
 
-        read -rp "按回车键返回主菜单..." _
+        read -rp "按回车键返回主菜单..." _ || exit 0
     done
 }
 
