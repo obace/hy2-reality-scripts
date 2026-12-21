@@ -407,8 +407,14 @@ write_config() {
     fi
 
     mkdir -p "$CONFIG_DIR"
-    local tmp_file
-    tmp_file=$(mktemp "${CONFIG_DIR}/.config.json.XXXXXX") || {
+    local tmp_base tmp_file
+    tmp_base=$(mktemp "${CONFIG_DIR}/.config.XXXXXX") || {
+        echo -e "${RED}创建临时配置文件失败！${PLAIN}"
+        return 1
+    }
+    tmp_file="${tmp_base}.json"
+    mv -f "$tmp_base" "$tmp_file" || {
+        rm -f "$tmp_base"
         echo -e "${RED}创建临时配置文件失败！${PLAIN}"
         return 1
     }
