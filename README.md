@@ -5,7 +5,7 @@
 1. **`hy.sh`**：**Hysteria 2**（分地区随机伪装域名 + 自签名证书版，走 **UDP**，快捷指令：`hy2`）
 2. **`reality.sh`**：**VLESS + TCP + XTLS-Vision + REALITY**（无需自签证书，走 **TCP**，快捷指令：`vless`）
 3. **`ss.sh`**：**Shadowsocks**（`shadowsocks-rust`，`aes-128-gcm` + 纯 **TCP**，快捷指令：`ssmgr`）
-4. **`vless-tcp.sh`**：**VLESS (纯 TCP 无 TLS)**（`Xray-core`，`security=none` + 纯 **TCP**，快捷指令：`vless-tcp`）
+4. **`vless-tcp.sh`**：**VLESS (纯 TCP 无 TLS)**（`Xray-core`，`security=none` + 纯 **TCP**，首次运行无交互自动部署，快捷指令：`vless`）
 
 ---
 
@@ -68,7 +68,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 - **双栈友好**：正确读取 `/proc/net/if_inet6` 内容自动监听 `::` 或 `0.0.0.0`，并自动输出 IPv4 与 IPv6（如存在）分享链接。
 - **支持落地 IP**：基于 Xray 原生 `socks` / `http` 出站，菜单可随时设置或清除落地代理，修改后自动校验配置并支持失败回滚。
 - **自动校验与防火墙**：下载 Xray-core 自动校验 `SHA2-256`；写入配置前执行 `xray run -test`；自动放行并清理 **TCP** 端口。
-- **快捷管理**：安装后输入 `vless-tcp` 即可随时呼出管理菜单。
+- **无交互一键部署**：首次执行脚本无需任何交互，自动选择随机高位端口 (`10000-65000`) 与随机 UUID 并直接输出分享链接。
+- **快捷管理**：安装后输入 `vless` 即可呼出管理菜单（菜单 `5` 可添加/清除落地 IP；注意会覆盖同机旧的 `reality.sh` `vless` 快捷指令）。
 
 ### 🚀 一键安装
 ```bash
@@ -84,7 +85,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 | **Hysteria 2** | `hy2` | `/etc/hysteria/config.yaml` | `hysteria-server` |
 | **VLESS + REALITY** | `vless` | `/usr/local/etc/xray-reality/config.json` | `xray-reality` |
 | **Shadowsocks** | `ssmgr` | `/etc/shadowsocks-rust/config.json` | `shadowsocks-rust` |
-| **VLESS (纯 TCP)** | `vless-tcp` | `/usr/local/etc/xray-vless-tcp/config.json` | `xray-vless-tcp` |
+| **VLESS (纯 TCP)** | `vless` | `/usr/local/etc/xray-vless-tcp/config.json` | `xray-vless-tcp` |
 
 > 若之前已安装过旧版脚本，可直接执行以下指令更新本地快捷命令：
 > - 更新 `hy2`：`curl -fsSL https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/hy.sh -o /usr/local/bin/hy2 && chmod +x /usr/local/bin/hy2`

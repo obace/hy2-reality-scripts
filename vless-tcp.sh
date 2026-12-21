@@ -3,8 +3,9 @@
 # ==========================================
 # VLESS (纯 TCP 无 TLS) 一键管理脚本
 #   - 协议: VLESS + TCP (encryption=none / security=none)
-#   - 快捷指令: 输入 vless-tcp 即可呼出菜单 (不与 reality.sh 的 vless 冲突)
-#   - 特性: 复用 Xray-core / SHA256 校验 / IPv4+IPv6 双栈自动适配 / 随机高位端口 / 自动放行 TCP 防火墙 / 支持 SOCKS5/HTTP 落地
+#   - 首次执行: 无交互自动部署 (随机高位端口 10000-65000)，直接输出连接信息
+#   - 快捷指令: 安装后输入 vless 即可呼出管理菜单 (支持设置/清除落地 IP)
+#   - 特性: 复用 Xray-core / SHA256 校验 / IPv4+IPv6 双栈自动适配 / 自动放行 TCP 防火墙
 # ==========================================
 
 # 脚本托管地址 (用于在线安装模式创建快捷指令)
@@ -19,7 +20,8 @@ PLAIN="\033[0m"
 # 路径与服务定义 (独立服务名与配置目录，不与 reality.sh 冲突)
 XRAY_BIN="/usr/local/bin/xray"
 SHARE_DIR="/usr/local/share/xray"
-SHORTCUT_BIN="/usr/local/bin/vless-tcp"
+SHORTCUT_BIN="/usr/local/bin/vless"
+LEGACY_SHORTCUT_BIN="/usr/local/bin/vless-tcp"
 CONFIG_DIR="/usr/local/etc/xray-vless-tcp"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 SERVICE_NAME="xray-vless-tcp"
@@ -568,18 +570,20 @@ close_firewall_port() {
     fi
 }
 
-# 创建快捷指令 (vless-tcp)
+# 创建快捷指令 (vless)
 create_shortcut() {
-    echo -e "${YELLOW}正在创建快捷指令 'vless-tcp'...${PLAIN}"
+    echo -e "${YELLOW}正在创建快捷指令 'vless'...${PLAIN}"
 
     if [[ -f "$0" && -s "$0" && "$0" != "bash" && "$0" != "-bash" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
         if [[ -e "$SHORTCUT_BIN" && "$0" -ef "$SHORTCUT_BIN" ]]; then
             chmod +x "$SHORTCUT_BIN" 2>/dev/null || true
-            echo -e "${GREEN}快捷指令 'vless-tcp' 已是当前脚本，无需重复创建。${PLAIN}"
+            rm -f "$LEGACY_SHORTCUT_BIN"
+            echo -e "${GREEN}快捷指令 'vless' 已是当前脚本，无需重复创建。${PLAIN}"
             return 0
         fi
         if cp -f "$0" "$SHORTCUT_BIN" && chmod +x "$SHORTCUT_BIN"; then
-            echo -e "${GREEN}快捷指令创建成功！以后输入 vless-tcp 即可管理。${PLAIN}"
+            rm -f "$LEGACY_SHORTCUT_BIN"
+            echo -e "${GREEN}快捷指令创建成功！以后输入 vless 即可管理。${PLAIN}"
             return 0
         else
             echo -e "${YELLOW}警告：复制快捷指令失败，不影响当前服务使用。${PLAIN}"
@@ -595,7 +599,8 @@ create_shortcut() {
     if curl -fsSL --max-time 15 "$SCRIPT_URL" -o "$tmp_file" && [[ -s "$tmp_file" ]]; then
         chmod +x "$tmp_file"
         mv -f "$tmp_file" "$SHORTCUT_BIN"
-        echo -e "${GREEN}快捷指令创建成功！以后输入 vless-tcp 即可管理。${PLAIN}"
+        rm -f "$LEGACY_SHORTCUT_BIN"
+        echo -e "${GREEN}快捷指令创建成功！以后输入 vless 即可管理。${PLAIN}"
         return 0
     fi
 
@@ -1046,7 +1051,7 @@ uninstall_vless_tcp() {
 
     rm -f "$SERVICE_FILE"
     rm -rf "$CONFIG_DIR"
-    rm -f "$SHORTCUT_BIN"
+    rm -f "$SHORTCUT_BIN" "$LEGACY_SHORTCUT_BIN"
     userdel "$RUN_USER" 2>/dev/null || true
 
     if ! has_other_xray_service; then
@@ -1104,7 +1109,7 @@ menu() {
         echo -e " 7. 卸载 VLESS-TCP"
         echo -e " 0. 退出"
         echo -e "#############################################"
-        echo -e " 提示: 输入 ${GREEN}vless-tcp${PLAIN} 可随时调出此菜单"
+        echo -e " 提示: 输入 ${GREEN}vless${PLAIN} 可随时调出此菜单"
         echo -e "#############################################"
 
         read -rp "请选择 [0-7]: " choice || exit 0
@@ -1134,5 +1139,14 @@ menu() {
     done
 }
 
-# 运行菜单
-menu
+# 入口：未安装时无交互自动部署，已安装时进入管理菜单
+main() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo -e "${YELLOW}检测到尚未安装 VLESS-TCP，开始无交互自动部署（随机高位端口）...${PLAIN}"
+        install_vless_tcp
+        exit $?
+    fi
+    menu
+}
+
+main
