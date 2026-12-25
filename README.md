@@ -92,6 +92,11 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/tsubasa.sh)
 ```
 
+> **AWS Wavelength 中转转发脚本 (`tsubasa-fwd.sh`)**：用于在同区域普通 EC2 上将公网 `UDP 15000-15999` 转发至 Wavelength EC2 内网端口（默认 `15300`）：
+> ```bash
+> bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/tsubasa-fwd.sh)
+> ```
+
 ---
 
 ## 💡 常用管理指令
