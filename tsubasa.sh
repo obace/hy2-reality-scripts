@@ -51,6 +51,11 @@ is_valid_ipv4() {
     (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
 }
 
+is_valid_ipv6() {
+    local ip="$1"
+    [[ "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ && "$ip" != *:::* ]]
+}
+
 install_dependencies() {
     local missing=()
     local os_info=""
@@ -123,6 +128,17 @@ get_ipv4() {
     fi
 }
 
+get_ipv6() {
+    local ip=""
+    ip=$(curl -fs6 --max-time 4 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]')
+    if ! is_valid_ipv6 "$ip"; then
+        ip=$(curl -fs6 --max-time 4 https://ipv6.icanhazip.com 2>/dev/null | tr -d '[:space:]')
+    fi
+    if is_valid_ipv6 "$ip"; then
+        echo "$ip"
+    fi
+}
+
 detect_firewall_backend() {
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         echo "ufw"
@@ -154,6 +170,12 @@ open_firewall_udp() {
                 iptables -I INPUT -p udp --dport "${listen_port}" -j ACCEPT 2>/dev/null || true
             iptables -C INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || \
                 iptables -I INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || true
+            if command -v ip6tables >/dev/null 2>&1; then
+                ip6tables -C INPUT -p udp --dport "${listen_port}" -j ACCEPT 2>/dev/null || \
+                    ip6tables -I INPUT -p udp --dport "${listen_port}" -j ACCEPT 2>/dev/null || true
+                ip6tables -C INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || \
+                    ip6tables -I INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || true
+            fi
             ;;
     esac
 }
@@ -179,6 +201,14 @@ close_firewall_udp() {
             while iptables -C INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null; do
                 iptables -D INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || break
             done
+            if command -v ip6tables >/dev/null 2>&1; then
+                while ip6tables -C INPUT -p udp --dport "${listen_port}" -j ACCEPT 2>/dev/null; do
+                    ip6tables -D INPUT -p udp --dport "${listen_port}" -j ACCEPT 2>/dev/null || break
+                done
+                while ip6tables -C INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null; do
+                    ip6tables -D INPUT -p udp --dport "${hop_start}:${hop_end}" -j ACCEPT 2>/dev/null || break
+                done
+            fi
             ;;
     esac
 }
@@ -254,12 +284,20 @@ delete_rule() {
     while iptables -t nat -C PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}" 2>/dev/null; do
         iptables -t nat -D PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}"
     done
+    if command -v ip6tables >/dev/null 2>&1; then
+        while ip6tables -t nat -C PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}" 2>/dev/null; do
+            ip6tables -t nat -D PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}" 2>/dev/null || break
+        done
+    fi
 }
 
 case "\${ACTION}" in
     start)
         delete_rule
         iptables -t nat -A PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}"
+        if command -v ip6tables >/dev/null 2>&1; then
+            ip6tables -t nat -A PREROUTING -p udp --dport "\${HOP_RANGE}" -j REDIRECT --to-ports "\${LISTEN_PORT}" 2>/dev/null || true
+        fi
         ;;
     stop)
         delete_rule
@@ -362,27 +400,39 @@ show_link() {
         return 1
     fi
 
-    local ip
-    ip=$(get_ipv4)
-    if [[ -z "$ip" ]]; then
-        ip="<你的VPS公网IP>"
-    fi
-
-    local link
-    link=$(TSUBASA_PASSWORD="$PASSWORD" "$TSUBASA_BIN" -config "$EXIT_TOML" -link "$ip" 2>/dev/null)
+    local ip4 ip6
+    ip4=$(get_ipv4)
+    ip6=$(get_ipv6)
 
     echo ""
     echo -e "${GREEN}============================================================${PLAIN}"
     echo -e " ${GREEN}tsubasa 部署信息${PLAIN}"
     echo -e "${GREEN}============================================================${PLAIN}"
-    echo -e " 服务器 IP  : ${GREEN}${ip}${PLAIN}"
+    echo -e " 公网 IPv4  : ${GREEN}${ip4:-未检测到}${PLAIN}"
+    echo -e " 公网 IPv6  : ${GREEN}${ip6:-未检测到}${PLAIN}"
     echo -e " 监听端口   : ${GREEN}${LISTEN_PORT}${PLAIN} (UDP)"
     echo -e " 端口跳跃   : ${GREEN}UDP ${HOP_START}-${HOP_END} -> ${LISTEN_PORT}${PLAIN}"
     echo -e " QUIC 伪装  : ${GREEN}${LOOK_SITE}${PLAIN}"
     echo -e " 节点密码   : ${GREEN}${PASSWORD}${PLAIN}"
     echo -e "------------------------------------------------------------"
-    echo -e " ${YELLOW}tsubasa:// 导入链接 (yamabiko / yamabiko-slugger):${PLAIN}"
-    echo -e " ${GREEN}${link}${PLAIN}"
+    if [[ -n "$ip4" ]]; then
+        local link4
+        link4=$(TSUBASA_PASSWORD="$PASSWORD" "$TSUBASA_BIN" -config "$EXIT_TOML" -link "$ip4" 2>/dev/null)
+        echo -e " ${YELLOW}IPv4 tsubasa:// 链接:${PLAIN}"
+        echo -e " ${GREEN}${link4}${PLAIN}"
+    fi
+    if [[ -n "$ip6" ]]; then
+        local link6
+        link6=$(TSUBASA_PASSWORD="$PASSWORD" "$TSUBASA_BIN" -config "$EXIT_TOML" -link "$ip6" 2>/dev/null)
+        echo -e " ${YELLOW}IPv6 tsubasa:// 链接:${PLAIN}"
+        echo -e " ${GREEN}${link6}${PLAIN}"
+    fi
+    if [[ -z "$ip4" && -z "$ip6" ]]; then
+        local link_fallback
+        link_fallback=$(TSUBASA_PASSWORD="$PASSWORD" "$TSUBASA_BIN" -config "$EXIT_TOML" -link "<你的VPS公网IP>" 2>/dev/null)
+        echo -e " ${YELLOW}tsubasa:// 链接:${PLAIN}"
+        echo -e " ${GREEN}${link_fallback}${PLAIN}"
+    fi
     echo -e "------------------------------------------------------------"
     echo -e " ${YELLOW}提示：请确保云厂商安全组已放行入站 UDP ${HOP_START}-${HOP_END}！${PLAIN}"
     echo -e " ${YELLOW}快捷管理命令：tsubasa${PLAIN}"
