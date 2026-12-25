@@ -1,11 +1,12 @@
-# 🚀 Hysteria 2 / VLESS-REALITY / Shadowsocks / VLESS-TCP 一键部署脚本合集
+# 🚀 Hysteria 2 / VLESS-REALITY / Shadowsocks / VLESS-TCP / tsubasa 一键部署脚本合集
 
-本仓库包含四个免域名的轻量级代理一键安装与管理脚本（均支持 CentOS、Debian、Ubuntu，互不冲突，可同机共存）：
+本仓库包含五个免域名的轻量级代理一键安装与管理脚本（均支持 CentOS、Debian、Ubuntu，互不冲突，可同机共存）：
 
 1. **`hy.sh`**：**Hysteria 2**（分地区随机伪装域名 + 自签名证书版，走 **UDP**，快捷指令：`hy2`）
 2. **`reality.sh`**：**VLESS + TCP + XTLS-Vision + REALITY**（无需自签证书，走 **TCP**，快捷指令：`vless`）
 3. **`ss.sh`**：**Shadowsocks**（`shadowsocks-rust`，`aes-128-gcm` + 纯 **TCP**，快捷指令：`ssmgr`）
 4. **`vless-tcp.sh`**：**VLESS (纯 TCP 无 TLS)**（`Xray-core`，`security=none` + 纯 **TCP**，首次运行无交互自动部署，快捷指令：`vless`）
+5. **`tsubasa.sh`**：**tsubasa**（UDP 抗丢包隧道 / VPN，`FEC` + `QUIC 伪装` + `UDP 15000-15999` 端口跳跃，首次运行无交互自动部署，快捷指令：`tsubasa`）
 
 ---
 
@@ -78,6 +79,21 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 
 ---
 
+## 5. tsubasa (UDP 抗丢包隧道 / VPN) (`tsubasa.sh`)
+
+### ✨ 脚本特点
+- **无交互一键部署**：首次执行自动下载官方 `AFK-in-RL/tsubasa` 最新预编译包（支持 **SHA256 校验**），默认开启 `FEC`、`TCP Streams` 与 `QUIC` 伪装（默认伪装站点 `www.naver.com:443`），部署完成后直接输出 `tsubasa://` 分享链接。
+- **开箱即用端口跳跃**：服务端默认监听 `UDP 15300`，并自动通过 `iptables` NAT 将 `UDP 15000-15999` 端口跳跃流量转发至 `15300`（随 `systemd` 服务启停自动管理规则），完美兼容 `yamabiko` / `yamabiko-slugger` 客户端。
+- **自动放行防火墙**：自动放行 **UDP** 端口及端口跳跃范围（支持 `ufw`、`firewalld`、`iptables`）。
+- **快捷管理**：安装后输入 `tsubasa` 即可呼出管理菜单（支持修改伪装站点、端口跳跃范围、重置密码、查看日志、卸载）。
+
+### 🚀 一键安装
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/tsubasa.sh)
+```
+
+---
+
 ## 💡 常用管理指令
 
 | 协议 | 快捷指令 | 配置文件路径 | 服务名称 |
@@ -86,6 +102,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs
 | **VLESS + REALITY** | `vless` | `/usr/local/etc/xray-reality/config.json` | `xray-reality` |
 | **Shadowsocks** | `ssmgr` | `/etc/shadowsocks-rust/config.json` | `shadowsocks-rust` |
 | **VLESS (纯 TCP)** | `vless` | `/usr/local/etc/xray-vless-tcp/config.json` | `xray-vless-tcp` |
+| **tsubasa** | `tsubasa` | `/etc/tsubasa/exit.toml` | `tsubasa-tun` |
 
 > 若之前已安装过旧版脚本，可直接执行以下指令更新本地快捷命令：
 > - 更新 `hy2`：`curl -fsSL https://raw.githubusercontent.com/obace/hy2-reality-scripts/refs/heads/main/hy.sh -o /usr/local/bin/hy2 && chmod +x /usr/local/bin/hy2`
